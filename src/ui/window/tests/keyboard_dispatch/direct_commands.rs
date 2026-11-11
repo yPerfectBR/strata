@@ -18,7 +18,7 @@ struct Seen {
     modal: bool,
     selected: Vec<usize>,
     focused: String,
-    sort: (SortKey, SortDirection),
+    sort: (crate::model::SortOptions, bool),
     clipboard: Option<String>,
     names: Vec<String>,
     children: usize,
@@ -157,6 +157,48 @@ const DEFAULT_ROWS: &[Row] = &[
         Effect::Sort,
     ),
     row(
+        SORT_BY_EXTENSION,
+        &[SORT, Binding::plain(Key::x)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
+        SORT_BY_CREATED,
+        &[SORT, Binding::plain(Key::b)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
+        SORT_BY_UNSORTED,
+        &[SORT, Binding::plain(Key::u)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
+        SORT_BY_NATURAL,
+        &[SORT, Binding::plain(Key::n)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
+        SORT_BY_ALPHABETICAL,
+        &[SORT, Binding::plain(Key::l)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
+        SORT_BY_CASE_SENSITIVE,
+        &[SORT, Binding::plain(Key::c)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
+        SORT_BY_FOLDERS_FIRST,
+        &[SORT, Binding::plain(Key::f)],
+        "a.txt",
+        Effect::Sort,
+    ),
+    row(
         COPY_AS_PATH,
         &[COPY_AS, Binding::plain(Key::c)],
         "a.txt",
@@ -286,13 +328,14 @@ impl Direct {
     fn seen(&self) -> Seen {
         let fixture = &self.fixture;
         let browser = fixture.view.browser();
+        let preferences = browser.column_preferences(0).expect("column");
         Seen {
             prompt: fixture.shortcuts.open_prompt_kind(),
             feedback: fixture.shortcuts.feedback_text(),
             modal: modal_visible(&fixture.overlay),
             selected: fixture.selected(),
             focused: focused_name(&browser),
-            sort: browser.column_preferences(0).expect("column").sort(),
+            sort: (preferences.sort_options(), preferences.folders_first),
             clipboard: gtk::gdk::Display::default()
                 .expect("display")
                 .clipboard()
@@ -336,7 +379,16 @@ impl Direct {
             Effect::Sort => (SortKey::Type, SortDirection::Descending),
             _ => (SortKey::Name, SortDirection::Ascending),
         };
+        browser.set_folders_first(0, true);
         browser.set_sort(0, sort.0, sort.1);
+        pump(50);
+        browser.set_name_comparison(
+            0,
+            crate::model::NameComparison {
+                natural: row.command != SORT_BY_NATURAL,
+                case_sensitive: false,
+            },
+        );
         gtk::gdk::Display::default()
             .expect("display")
             .clipboard()

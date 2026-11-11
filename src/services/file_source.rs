@@ -201,6 +201,7 @@ pub(crate) fn io_error_reason(error: &std::io::Error) -> Option<&'static str> {
         ErrorKind::NotConnected => "The location is no longer connected",
         ErrorKind::StaleNetworkFileHandle => "The network file handle is no longer valid",
         ErrorKind::ExecutableFileBusy => "The file is running and cannot be changed",
+        ErrorKind::CrossesDevices => "The destination is on a different file system",
         _ => return None,
     })
 }
@@ -256,6 +257,24 @@ pub(crate) fn describes_refused_credentials(message: &str) -> bool {
     ]
     .iter()
     .any(|reason| message.contains(reason))
+}
+
+/// [`gio_error_message`] for mount, unmount and eject failures. UDisks and
+/// eject(1) report a busy device as `G_IO_ERROR_FAILED`, with the cause only
+/// in the system's own text.
+pub(crate) fn gio_device_error_message(error: &glib::Error) -> String {
+    if error.matches(gtk::gio::IOErrorEnum::Failed) && describes_busy_device(error.message()) {
+        return crate::i18n::tr("The item is in use");
+    }
+    gio_error_message(error)
+}
+
+/// Whole phrases, because these messages also carry device labels and mount paths.
+fn describes_busy_device(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["resource busy", "mount point busy", "target is busy"]
+        .iter()
+        .any(|reason| message.contains(reason))
 }
 
 fn gio_error_reason(error: &glib::Error) -> Option<&'static str> {
@@ -343,15 +362,49 @@ pub struct UriCredentials {
     pub password: String,
 }
 
+/// Host text (authority minus user-info and port) of a `scheme://` URI, verbatim.
+fn host_text(uri: &str) -> Option<&str> {
+    let rest = &uri[uri.find("://")? + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        Some(&hostport[..end + 2])
+    } else {
+        Some(hostport.split(':').next().filter(|host| !host.is_empty())?)
+    }
+}
+
+/// Like `Uri::to_str`, but the host keeps the input's original spelling.
+/// GUri IDNA-encodes non-ASCII hosts on re-serialization, which turns gvfs
+/// device URIs (mtp device names may contain CJK) into `xn--` names that the
+/// gvfs backend cannot resolve.
+fn to_str_preserving_host(input: &str, uri: &glib::Uri) -> String {
+    let normalized = uri.to_str().to_string();
+    match (host_text(input), host_text(&normalized)) {
+        (Some(raw_host), Some(norm_host)) if !raw_host.is_empty() && !norm_host.is_empty() => {
+            normalized.replacen(norm_host, raw_host, 1)
+        }
+        _ => normalized,
+    }
+}
+
 /// Removes URI user-info secrets while preserving the username separately.
 /// Path, query and fragment keep GIO's percent-encoding so non-UTF-8 names survive.
+/// The host is preserved verbatim from `input`: GUri re-serialization IDNA-encodes
+/// non-ASCII hosts (`mtp://OnePlus_一加_...` becomes `mtp://xn--...`), which gvfs
+/// backends cannot match to their device names (the location then never resolves).
 pub fn sanitize_uri_credentials(
     input: &str,
 ) -> Result<(String, Option<UriCredentials>), LocationValidationError> {
     let uri = glib::Uri::parse(input, GIO_URI_PARSE_FLAGS)
         .map_err(|_| LocationValidationError::InvalidUri)?;
     if !uri_contains_credentials(&uri) {
-        return Ok((uri.to_str().to_string(), None));
+        return Ok((to_str_preserving_host(input, &uri), None));
     }
 
     let mut username = uri.user().map(|user| user.to_string()).unwrap_or_default();
@@ -377,7 +430,7 @@ pub fn sanitize_uri_credentials(
             .map(str::to_owned);
     }
 
-    let sanitized = glib::Uri::build_with_user(
+    let rebuilt = glib::Uri::build_with_user(
         GIO_URI_BUILD_FLAGS,
         &uri.scheme(),
         (!username.is_empty()).then_some(username.as_str()),
@@ -388,9 +441,8 @@ pub fn sanitize_uri_credentials(
         &uri.path(),
         uri.query().as_deref(),
         uri.fragment().as_deref(),
-    )
-    .to_str()
-    .to_string();
+    );
+    let sanitized = to_str_preserving_host(input, &rebuilt);
     let credentials = UriCredentials {
         username,
         password: password.unwrap_or_default(),
@@ -596,11 +648,20 @@ pub struct MetadataUpdate {
     pub location: Location,
     pub size: MetadataValue<u64>,
     pub modified_unix_seconds: MetadataValue<i64>,
+    pub created_unix_seconds: MetadataValue<i64>,
     pub mode: MetadataValue<u32>,
     pub image_dimensions: MetadataValue<(u32, u32)>,
     pub child_count: MetadataValue<u64>,
     pub duration_seconds: MetadataValue<u64>,
     pub listable: MetadataValue<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WatchRequest {
+    pub location: Location,
+    pub include_hidden: bool,
+    /// The folder's identity from the load that asked for the watch.
+    pub began_on: Option<ItemIdentity>,
 }
 
 #[derive(Clone, Debug)]
@@ -702,12 +763,11 @@ pub trait FileSource {
 
     fn start_watch(
         &self,
-        location: Location,
-        include_hidden: bool,
+        request: WatchRequest,
         notify: Rc<dyn Fn(DirectoryChange)>,
         report: Rc<dyn Fn(Watching)>,
     ) -> LoadHandle {
-        match self.watch(location, include_hidden, notify) {
+        match self.watch(request.location, request.include_hidden, notify) {
             Some(watch) => {
                 report(Watching::Live);
                 watch
@@ -744,11 +804,13 @@ pub trait FileSource {
         LoadHandle::new(|| {})
     }
 
-    /// Finds the folder in `parent` that matches `identity`, such as one renamed in place.
-    /// Emits `None` when nothing matches or `parent` cannot be listed.
+    /// Finds where the folder last seen at `departed` went by its `identity`: renamed in
+    /// place, or carried along by an ancestor renamed in place. Only the nearest existing
+    /// ancestor of `departed` is searched. Emits `None` when nothing matches or that
+    /// ancestor cannot be listed.
     fn find_by_identity(
         &self,
-        _parent: Location,
+        _departed: Location,
         _identity: ItemIdentity,
         emit: Rc<dyn Fn(Option<Location>)>,
     ) -> LoadHandle {

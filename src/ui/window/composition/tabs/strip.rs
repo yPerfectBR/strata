@@ -11,8 +11,8 @@ use gtk::{gdk, glib, prelude::*};
 use crate::ui::{
     accessibility,
     browser::{
-        BrowserView, PreparedFileDrop, file_drop_action, file_drop_commit,
-        locations_from_file_list_value, prepare_file_drop_target,
+        BrowserView, DropHandler, PreparedFileDrop, attach_drop_target, commit_dropped_value,
+        file_drop_action, prepare_file_drop_target,
     },
     motion,
 };
@@ -124,6 +124,7 @@ pub(super) struct TabStrip {
     row: gtk::Box,
     scroller: gtk::ScrolledWindow,
     overlay: gtk::Overlay,
+    empty_space: gtk::WindowHandle,
     line: gtk::DrawingArea,
     headers: Rc<RefCell<Vec<Header>>>,
     indicator: Rc<Indicator>,
@@ -229,6 +230,7 @@ impl TabStrip {
             row,
             scroller,
             overlay,
+            empty_space: handle,
             line,
             headers,
             indicator,
@@ -245,7 +247,7 @@ impl TabStrip {
 
     pub(super) fn install_drop(&self, state: &Rc<TabWindow>) {
         drop::install(state, self.overlay.upcast_ref(), false);
-        drop::track_folder_drag(state);
+        drop::install(state, self.empty_space.upcast_ref(), true);
     }
 
     pub(super) fn refresh_visibility(&self) {
@@ -261,8 +263,7 @@ impl TabStrip {
             .drag_source
             .upgrade()
             .and_then(|source| source.drag())
-            .or_else(|| crate::ui::window::pinned_drop::active_drag_source()?.drag())
-            .or_else(|| crate::ui::browser::active_file_drag_source()?.drag());
+            .or_else(crate::ui::window::keyboard::active_item_drag);
         let Some(drag) = drag else {
             return false;
         };
@@ -539,14 +540,6 @@ fn install_file_drop(state: &Rc<TabWindow>, id: u64, widget: &gtk::Box, browser:
     } = prepare_file_drop_target(move || {
         destination_browser.upgrade()?.browser().active_location()
     });
-    target.connect_accept(|target, offered| {
-        drop::folder_locations(offered).is_none()
-            && offered.actions().intersects(target.actions())
-            && offered
-                .formats()
-                .union_deserialize_types()
-                .contains_type(gdk::FileList::static_type())
-    });
     let hover = Rc::new(Cell::new(0_u64));
     let enter_hover = hover.clone();
     let weak = Rc::downgrade(state);
@@ -578,41 +571,44 @@ fn install_file_drop(state: &Rc<TabWindow>, id: u64, widget: &gtk::Box, browser:
     target.connect_motion(move |target, _, _| file_drop_action(target, &motion_drop));
     let weak_browser = browser.downgrade();
     let weak = Rc::downgrade(state);
+    let state_for_drop = drop_state.clone();
     target.connect_drop(move |target, value, _, _| {
         let (Some(state), Some(browser)) = (weak.upgrade(), weak_browser.upgrade()) else {
             return false;
         };
-        if state.blocked()
-            || target
-                .current_drop()
-                .as_ref()
-                .and_then(drop::folder_locations)
-                .is_some()
-        {
+        if state.blocked() {
             return false;
         }
         let Some(destination) = browser.browser().active_location() else {
             return false;
         };
-        let Some(sources) =
-            locations_from_file_list_value(value).filter(|sources| !sources.is_empty())
-        else {
-            return false;
-        };
-        if file_drop_action(target, &drop_state).is_empty() {
+        if file_drop_action(target, &state_for_drop).is_empty() {
             return false;
         }
         state.select(id);
-        file_drop_commit(
+        commit_dropped_value(
             target,
+            value,
             destination,
-            sources,
-            &drop_state,
-            move |destination, sources, commit| {
-                browser.commit_file_drop(destination, sources, commit);
-            },
-        );
-        true
+            &state_for_drop,
+            move |destination, request| browser.commit_drop(destination, request),
+        )
     });
-    widget.add_controller(target);
+    // Images dropped on a tab are read before this runs; select it as the
+    // main target's drop does.
+    let handler: DropHandler = {
+        let browser = browser.downgrade();
+        let weak = Rc::downgrade(state);
+        Rc::new(move |destination, request| {
+            if let Some(state) = weak.upgrade()
+                && !state.blocked()
+            {
+                state.select(id);
+            }
+            if let Some(browser) = browser.upgrade() {
+                browser.commit_drop(destination, request);
+            }
+        })
+    };
+    attach_drop_target(widget, &target, &drop_state, handler);
 }
