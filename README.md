@@ -316,6 +316,16 @@ sudo pacman -S --needed bubblewrap ffmpeg ffmpegthumbnailer fontconfig \
 sudo pacman -S --needed gvfs-smb imagemagick libraw dcraw squashfs-tools
 ```
 
+On Fedora (prefer the [COPR package](#fedora), which installs these itself):
+
+```bash
+sudo dnf install bubblewrap ffmpeg-free ffmpegthumbnailer fontconfig \
+  gstreamer1 gstreamer1-plugin-libav gstreamer1-plugins-base gstreamer1-plugins-good \
+  gtk4 gtksourceview5 gvfs poppler-glib
+# Optional SMB, AppImage icon, and broader camera RAW support:
+sudo dnf install gvfs-smb ImageMagick LibRaw dcraw squashfs-tools
+```
+
 GTK **4.12 or newer** and glibc **2.39 or newer** are required. Other glibc-based distributions may work when they provide equivalent runtime libraries, but their package names and binary compatibility vary. Systems with an older glibc must [build Strata from source](#development-and-documentation).
 
 Device discovery requires the GVfs UDisks2 volume monitor (`gvfs` on Arch and
@@ -403,6 +413,12 @@ In the default map, useful shortcuts include <kbd>Ctrl</kbd>+<kbd>K</kbd> for re
 Toggle [10xer mode](docs/10xer-mode.md) with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> for Yazi-style navigation and footer prompts; press it again to return to the default map. In 10xer mode, <kbd>l</kbd>/<kbd>→</kbd> enters preview, <kbd>h</kbd> returns to the listing without closing it, and <kbd>i</kbd> toggles it.
 
 In narrow or highly scaled windows, the file view takes priority: the preview shrinks, then hides when there is not enough room for both. Widening the window restores the preview and its session width automatically. Hidden previews pause playback and defer loading new selections; unchanged previews return without reloading the file.
+
+**Copy path** copies a plain path for pasting into a file dialog or another app.
+For example, `My Documents/report (1).pdf` keeps its spaces and parentheses.
+Strata does not quote it for a shell. <kbd>Ctrl</kbd>+<kbd>L</kbd> accepts that
+plain path and also a path copied from a terminal: quoted, backslash-escaped, or
+as a `file://` URI.
 
 ### Desktop entry
 
